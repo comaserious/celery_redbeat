@@ -1,0 +1,245 @@
+# from fastapi import FastAPI
+# from redbeat import RedBeatSchedulerEntry
+# from datetime import timedelta
+# from .celery_app import celery_app
+
+
+
+# @app.post("/schedule")
+# async def schedule_job():
+#     entry = RedBeatSchedulerEntry(
+#         name="test_beat_job",
+#         task="app.tasks.test_beat_task",
+#         schedule=timedelta(seconds=10),   # 10초마다 실행
+#         app=celery_app
+#     )
+#     entry.save()  # redis에 저장
+#     return {"message": "스케줄 등록 완료"}
+
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+from typing import Optional, List
+from datetime import timedelta
+from redbeat import RedBeatSchedulerEntry
+from celery.schedules import crontab
+from .celery_app import celery_app
+
+app = FastAPI()
+
+class ScheduleRequest(BaseModel):
+    username: str
+    interval_seconds: int
+
+@app.post("/schedule")
+async def add_schedule(req: ScheduleRequest):
+    # 스케줄 이름(키)는 사용자이름 포함 + timestamp 등으로 유니크하게
+    name = f"user_{req.username}_every_{req.interval_seconds}s"
+    entry = RedBeatSchedulerEntry(
+        name=name,
+        task="app.tasks.user_periodic_task",
+        schedule=timedelta(seconds=req.interval_seconds),
+        args=[req.username, req.interval_seconds],
+        app=celery_app
+    )
+    entry.save()
+    return {"message": "스케줄 등록됨", "schedule_name": name}
+
+@app.delete("/schedule")
+async def delete_schedule(username: str, interval_seconds: int):
+    name = f"user_{username}_every_{interval_seconds}s"
+    key = entry_key = f"redbeat:{name}"
+    try:
+        entry = RedBeatSchedulerEntry.from_key(key, app=celery_app)
+    except KeyError:
+        return {"message": "삭제할 스케줄이 없음", "schedule_name": name}
+
+    entry.delete()
+    return {"message": "스케줄 삭제됨", "schedule_name": name}
+
+
+class CronSchedule(BaseModel):
+    username: str
+    # 예: hour=9, minute=0  또는 day_of_week="monday"
+    minute: Optional[str] = "0"
+    hour: Optional[str] = "0"
+    day_of_week: Optional[str] = "*"
+    day_of_month: Optional[str] = "*"
+    month_of_year: Optional[str] = "*"
+
+def make_schedule_name(username: str, minute: str, hour: str,
+                       day_of_week: str, day_of_month: str, month_of_year: str):
+    # 이름 규칙: user_{username}_cron_{뭔가}
+    # * 문자를 all로 치환하여 Redis 키 이름 안전하게 만들기
+    def safe_str(s: str) -> str:
+        return s.replace("*", "all").replace("/", "_").replace(",", "_")
+    
+    return f"user_{username}_cron_{safe_str(day_of_week)}_{safe_str(hour)}h{safe_str(minute)}m"
+
+@app.post("/schedule/cron")
+async def add_cron_schedule(s: CronSchedule):
+    name = make_schedule_name(s.username, s.minute, s.hour,
+                              s.day_of_week, s.day_of_month, s.month_of_year)
+    entry = RedBeatSchedulerEntry(
+        name=name,
+        task="app.tasks.user_cron_task",
+        schedule=crontab(
+            minute=s.minute,
+            hour=s.hour,
+            day_of_week=s.day_of_week,
+            day_of_month=s.day_of_month,
+            month_of_year=s.month_of_year
+        ),
+        args=[s.username, f"cron: {s.minute} {s.hour} {s.day_of_week} {s.day_of_month} {s.month_of_year}"],
+        app=celery_app,
+        enabled=True  # 명시적으로 활성화
+    )
+    entry.save()
+    return {
+        "message": "cron 스케줄 등록됨", 
+        "schedule_name": name,
+        "schedule": {
+            "minute": s.minute,
+            "hour": s.hour,
+            "day_of_week": s.day_of_week,
+            "day_of_month": s.day_of_month,
+            "month_of_year": s.month_of_year
+        }
+    }
+
+@app.delete("/schedule/cron")
+async def delete_cron_schedule(username: str, 
+                               minute: str, hour: str,
+                               day_of_week: str = "*",
+                               day_of_month: str = "*", month_of_year: str = "*"):
+    name = make_schedule_name(username, minute, hour, day_of_week, day_of_month, month_of_year)
+    key = f"redbeat:{name}"
+    try:
+        entry = RedBeatSchedulerEntry.from_key(key, app=celery_app)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="스케줄 없음")
+    entry.delete()
+    return {"message": "cron 스케줄 삭제됨", "schedule_name": name}
+
+@app.put("/schedule/cron")
+async def update_cron_schedule(s: CronSchedule):
+    """기존 cron 스케줄을 수정합니다. 스케줄 이름으로 찾아서 업데이트합니다."""
+    # 기존 스케줄 찾기 (username으로 검색)
+    from redis import Redis
+    r = Redis(host="redis", port=6379, db=3)
+    keys = r.keys(f"redbeat:user_{s.username}_cron_*")
+    
+    if not keys:
+        raise HTTPException(status_code=404, detail=f"사용자 '{s.username}'의 스케줄을 찾을 수 없습니다")
+    
+    # 첫 번째 스케줄을 수정 (여러 개가 있으면 첫 번째만)
+    old_key = keys[0].decode()
+    old_entry = RedBeatSchedulerEntry.from_key(old_key, app=celery_app)
+    
+    # 새 스케줄로 업데이트
+    new_name = make_schedule_name(s.username, s.minute, s.hour,
+                                  s.day_of_week, s.day_of_month, s.month_of_year)
+    
+    # 기존 스케줄 삭제
+    old_entry.delete()
+    
+    # 새 스케줄 생성
+    new_entry = RedBeatSchedulerEntry(
+        name=new_name,
+        task="app.tasks.user_cron_task",
+        schedule=crontab(
+            minute=s.minute,
+            hour=s.hour,
+            day_of_week=s.day_of_week,
+            day_of_month=s.day_of_month,
+            month_of_year=s.month_of_year
+        ),
+        args=[s.username, f"cron: {s.minute} {s.hour} {s.day_of_week} {s.day_of_month} {s.month_of_year}"],
+        app=celery_app,
+        enabled=True  # 명시적으로 활성화
+    )
+    new_entry.save()
+    return {"message": "cron 스케줄 수정됨", "old_schedule_name": old_key, "new_schedule_name": new_name}
+
+@app.get("/schedule/cron/list")
+async def list_cron_schedules():
+    # 단순히 Redis의 redbeat schedule 목록 raw 출력 (예제용)
+    from redis import Redis
+    r = Redis(host="redis", port=6379, db=3)  # RedBeat schedule DB
+    keys = r.keys("redbeat:*")
+    return {"schedules": [k.decode() for k in keys]}
+
+@app.get("/schedule/cron/detail/{schedule_name:path}")
+async def get_cron_schedule_detail(schedule_name: str):
+    """스케줄의 상세 정보를 확인합니다."""
+    from redis import Redis
+    import json
+    
+    key = f"redbeat:{schedule_name}" if not schedule_name.startswith("redbeat:") else schedule_name
+    r = Redis(host="redis", port=6379, db=3)
+    
+    try:
+        entry = RedBeatSchedulerEntry.from_key(key, app=celery_app)
+        
+        # 스케줄 정보 가져오기
+        schedule_data = r.hgetall(key)
+        definition = json.loads(schedule_data.get(b"definition", b"{}").decode())
+        meta = json.loads(schedule_data.get(b"meta", b"{}").decode())
+        
+        return {
+            "schedule_name": schedule_name,
+            "key": key,
+            "definition": definition,
+            "meta": meta,
+            "next_run_at": str(entry.schedule.next_run_at(entry.last_run_at)) if hasattr(entry, 'last_run_at') else "N/A",
+            "enabled": definition.get("enabled", True)
+        }
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"스케줄 '{schedule_name}'을 찾을 수 없습니다")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"오류 발생: {str(e)}")
+
+@app.get("/schedule/cron/debug")
+async def debug_cron_schedules():
+    """모든 cron 스케줄의 디버그 정보를 반환합니다."""
+    from redis import Redis
+    import json
+    
+    r = Redis(host="redis", port=6379, db=3)
+    keys = r.keys("redbeat:*")
+    
+    schedules = []
+    for key in keys:
+        try:
+            key_str = key.decode()
+            schedule_data = r.hgetall(key)
+            definition = json.loads(schedule_data.get(b"definition", b"{}").decode())
+            meta = json.loads(schedule_data.get(b"meta", b"{}").decode())
+            
+            # RedBeatSchedulerEntry로 다음 실행 시간 계산
+            try:
+                entry = RedBeatSchedulerEntry.from_key(key_str, app=celery_app)
+                last_run = meta.get("last_run_at", {})
+                if last_run:
+                    from datetime import datetime
+                    # last_run_at 파싱 (간단한 버전)
+                    pass
+                next_run = "계산 중..."
+            except:
+                next_run = "계산 불가"
+            
+            schedules.append({
+                "key": key_str,
+                "name": definition.get("name", "N/A"),
+                "task": definition.get("task", "N/A"),
+                "schedule": definition.get("schedule", {}),
+                "enabled": definition.get("enabled", True),
+                "last_run_at": meta.get("last_run_at", "N/A"),
+                "next_run": next_run
+            })
+        except Exception as e:
+            schedules.append({
+                "key": key.decode(),
+                "error": str(e)
+            })
+    
+    return {"schedules": schedules, "total": len(schedules)}
