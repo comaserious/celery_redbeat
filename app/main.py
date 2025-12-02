@@ -17,14 +17,31 @@
 #     return {"message": "스케줄 등록 완료"}
 
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from typing import Optional, List
 from datetime import timedelta
 from redbeat import RedBeatSchedulerEntry
 from celery.schedules import crontab
 from .celery_app import celery_app
+import os
 
 app = FastAPI()
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+@app.get("/")
+async def read_index():
+    """루트 경로에서 index.html을 반환"""
+    index_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "index.html")
+    return FileResponse(index_path)
 
 class ScheduleRequest(BaseModel):
     username: str
@@ -112,3 +129,14 @@ async def list_cron_schedules():
     r = Redis(host="redis", port=6379, db=3)  # RedBeat schedule DB
     keys = r.keys("redbeat:*")
     return {"schedules": [k.decode() for k in keys]}
+
+@app.delete("/schedule/cron/by-key")
+async def delete_cron_schedule_by_key(schedule_key: str):
+    """스케줄 키로 직접 삭제"""
+    key = schedule_key if schedule_key.startswith("redbeat:") else f"redbeat:{schedule_key}"
+    try:
+        entry = RedBeatSchedulerEntry.from_key(key, app=celery_app)
+        entry.delete()
+        return {"message": "cron 스케줄 삭제됨", "schedule_key": key}
+    except KeyError:
+        raise HTTPException(status_code=404, detail="스케줄 없음")
